@@ -40,7 +40,11 @@ fn emit_state(app: &AppHandle, id: &str, state: hwax_core::state::ModuleState) {
 /// Install (or update to) `program.version`. The `program` is the already-fetched
 /// manifest entry — the caller (commands::install_module) looks it up from the
 /// cached manifest so we never trust a UI-supplied URL/sha.
-pub async fn install(app: &AppHandle, program: &Program) -> Result<()> {
+pub async fn install(
+    app: &AppHandle,
+    program: &Program,
+    cancel: std::sync::Arc<tokio::sync::Notify>,
+) -> Result<()> {
     let state = app.state::<AppState>();
     let cfg = state.config_snapshot();
     let paths = state.paths.clone();
@@ -48,10 +52,25 @@ pub async fn install(app: &AppHandle, program: &Program) -> Result<()> {
     let version = program.version.clone();
     let started_at = Utc::now();
 
-    let outcome = run_install(app, &state, &cfg, &paths, program).await;
+    // Race the install against a cancel signal (cancel_install → InstallControl).
+    // Cancelling drops the run_install future, which aborts the in-flight async
+    // download; the artifacts are cleaned up in the Cancelled arm below.
+    enum Outcome {
+        Done,
+        Failed(anyhow::Error),
+        Cancelled,
+    }
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.notified() => Outcome::Cancelled,
+        res = run_install(app, &state, &cfg, &paths, program) => match res {
+            Ok(()) => Outcome::Done,
+            Err(e) => Outcome::Failed(e),
+        }
+    };
 
     match outcome {
-        Ok(()) => {
+        Outcome::Done => {
             // Success report (e2e §5). sha was verified, status=success.
             let report = InstallReport::new(
                 &cfg.agent_id,
@@ -76,11 +95,35 @@ pub async fn install(app: &AppHandle, program: &Program) -> Result<()> {
             .client_meta(telemetry::client_meta());
             telemetry::record(app, ev);
 
+            // A successful install clears the error counter so one earlier
+            // transient failure doesn't pin the tray dot Red forever.
+            state.clear_errors();
             emit_state(app, &id, hwax_core::state::ModuleState::Installed);
             tracing::info!(id = %id, version = %version, "install succeeded");
             Ok(())
         }
-        Err(err) => {
+        Outcome::Cancelled => {
+            // Cancellation is NOT a failure: remove this attempt's artifacts, leave
+            // the error counter alone, and send no failure report. A previous
+            // version may still be installed, so re-derive the resting state.
+            let _ = tokio::fs::remove_file(paths.partial_download(&id, &version)).await;
+            let _ =
+                tokio::fs::remove_dir_all(paths.module_dir(&id).join(format!("{version}.staging")))
+                    .await;
+            let local =
+                hwax_core::store::try_read_current(&paths.module_dir(&id)).map(|c| c.version);
+            let st = hwax_core::state::decide_state(local.as_deref(), &version)
+                .unwrap_or(hwax_core::state::ModuleState::NotInstalled);
+            emit_state(app, &id, st);
+            let ev = AuditEvent::new(&cfg.agent_id, AuditKind::Install, Utc::now(), Severity::Warn)
+                .app(&id, &version)
+                .payload(json!({ "outcome": "cancelled" }))
+                .client_meta(telemetry::client_meta());
+            telemetry::record(app, ev);
+            tracing::info!(id = %id, version = %version, "install cancelled");
+            Ok(())
+        }
+        Outcome::Failed(err) => {
             // Clean up this attempt's artifacts so a failed install never leaves
             // orphaned bytes behind (e2e §6.3/§6.4 require '.partial 삭제';
             // v2 scenario D requires the staging dir be removed). Covers download,
@@ -136,7 +179,7 @@ async fn run_install(
         format!(
             "[{}] install {id} {version} from {}\n",
             time::now_rfc3339(),
-            pkg.url
+            pkg_url
         ),
     )
     .await;

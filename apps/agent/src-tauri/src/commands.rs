@@ -14,20 +14,74 @@ use hwax_core::time;
 use hwax_core::{install, store};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 
-/// Registry of currently-running module child processes, keyed by module id, so
-/// `stop_module` can terminate what `run_module` spawned (v2 §14).
+/// Kill-signal registry for currently-running module child processes, keyed by
+/// module id. `run_module` hands the `Child` to a reaper task and stores a
+/// one-shot sender here; the reaper removes the entry (and emits `Stopped`) when
+/// the process exits — naturally OR when `stop_module` fires the signal. Owning
+/// the `Child` in the reaper (rather than parking it here) guarantees a natural
+/// exit is always reaped: no leaked handle, no stuck "Running" (v2 §14).
 #[derive(Default)]
 pub struct RunRegistry {
-    children: Mutex<HashMap<String, tokio::process::Child>>,
+    killers: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl RunRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+/// Tracks in-flight installs by module id so (a) a second concurrent install of
+/// the same id is rejected — they would otherwise race on the shared
+/// `.partial`/`.staging` paths and `perform_swap` — and (b) `cancel_install` can
+/// actually cancel a running install through its `Notify` handle.
+#[derive(Default)]
+pub struct InstallControl {
+    inflight: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+}
+
+impl InstallControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reserve `id` for an install, returning its cancel handle. `None` means an
+    /// install for this id is already running.
+    fn begin(&self, id: &str) -> Option<Arc<tokio::sync::Notify>> {
+        let mut m = self.inflight.lock().expect("install control poisoned");
+        if m.contains_key(id) {
+            return None;
+        }
+        let n = Arc::new(tokio::sync::Notify::new());
+        m.insert(id.to_string(), n.clone());
+        Some(n)
+    }
+
+    fn end(&self, id: &str) {
+        self.inflight
+            .lock()
+            .expect("install control poisoned")
+            .remove(id);
+    }
+
+    /// Signal a running install to cancel. Returns false if none is in flight.
+    fn cancel(&self, id: &str) -> bool {
+        match self
+            .inflight
+            .lock()
+            .expect("install control poisoned")
+            .get(id)
+        {
+            Some(n) => {
+                n.notify_one();
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -245,19 +299,31 @@ pub async fn install_module(app: AppHandle, id: String, version: String) -> Resu
         }
         program
     };
-    installer::install(&app, &program)
-        .await
-        .map_err(|e| e.to_string())?;
+    // Reserve the id so two installs of the same module can't race on the shared
+    // .partial/.staging paths; the handle also lets cancel_install stop us.
+    let cancel = match app.state::<InstallControl>().begin(&id) {
+        Some(c) => c,
+        None => return Err(format!("'{id}' 설치가 이미 진행 중입니다")),
+    };
+    let result = installer::install(&app, &program, cancel).await;
+    app.state::<InstallControl>().end(&id);
+    result.map_err(|e| e.to_string())?;
     crate::tray::refresh(&app);
     Ok(())
 }
 
 #[tauri::command]
 pub async fn cancel_install(app: AppHandle, id: String) -> Result<(), String> {
-    let paths = app.state::<AppState>().paths.clone();
-    installer::cancel(&paths, &id)
-        .await
-        .map_err(|e| e.to_string())
+    // Signal the running install to abort (it removes its own .partial/.staging
+    // in the Cancelled arm). If nothing is in flight, just sweep any orphaned
+    // partials left by a previously crashed attempt.
+    if !app.state::<InstallControl>().cancel(&id) {
+        let paths = app.state::<AppState>().paths.clone();
+        installer::cancel(&paths, &id)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Roll back the active version by rewriting `current.json` (v2 §9). Pure logic
@@ -407,14 +473,41 @@ pub async fn run_module(app: AppHandle, id: String) -> Result<RunHandle, String>
         .stdout(std::process::Stdio::from(log_file))
         .stderr(std::process::Stdio::from(log_clone));
 
-    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let pid = child.id().unwrap_or(0);
 
+    // Hand the child to a reaper that owns it: it removes the registry entry and
+    // emits `Stopped` when the process exits — whether it exits on its own or via
+    // stop_module's kill signal. This is what prevents the leak + stuck "Running".
+    let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
     app.state::<RunRegistry>()
-        .children
+        .killers
         .lock()
         .expect("run registry poisoned")
-        .insert(id.clone(), child);
+        .insert(id.clone(), kill_tx);
+    {
+        let app2 = app.clone();
+        let id2 = id.clone();
+        tokio::spawn(async move {
+            let killed = tokio::select! {
+                _ = child.wait() => false,
+                _ = kill_rx => true,
+            };
+            if killed {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+            app2.state::<RunRegistry>()
+                .killers
+                .lock()
+                .expect("run registry poisoned")
+                .remove(&id2);
+            let _ = app2.emit(
+                "state:changed",
+                json!({ "id": id2, "state": ModuleState::Stopped }),
+            );
+        });
+    }
 
     let ev = AuditEvent::new(
         &cfg.agent_id,
@@ -436,15 +529,15 @@ pub async fn run_module(app: AppHandle, id: String) -> Result<RunHandle, String>
 
 #[tauri::command]
 pub async fn stop_module(app: AppHandle, id: String) -> Result<(), String> {
-    let child = app
+    let killer = app
         .state::<RunRegistry>()
-        .children
+        .killers
         .lock()
         .expect("run registry poisoned")
         .remove(&id);
-    if let Some(mut child) = child {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
+    if let Some(tx) = killer {
+        // Record the explicit stop; the reaper performs the actual kill + wait and
+        // emits the `Stopped` state when the process is gone.
         let cfg = app.state::<AppState>().config_snapshot();
         let ev = AuditEvent::new(
             &cfg.agent_id,
@@ -455,10 +548,7 @@ pub async fn stop_module(app: AppHandle, id: String) -> Result<(), String> {
         .app_id(&id)
         .client_meta(telemetry::client_meta());
         telemetry::record(&app, ev);
-        let _ = app.emit(
-            "state:changed",
-            json!({ "id": id, "state": ModuleState::Stopped }),
-        );
+        let _ = tx.send(());
     }
     Ok(())
 }
@@ -767,7 +857,8 @@ pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> 
 pub async fn install_update(app: AppHandle) -> Result<(), String> {
     let updater = updater_for(&app)?;
     let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
-        return Err("already up to date".into());
+        // Already current (e.g. check_update was re-invoked) — a no-op, not an error.
+        return Ok(());
     };
     update
         .download_and_install(|_chunk, _total| {}, || {})
