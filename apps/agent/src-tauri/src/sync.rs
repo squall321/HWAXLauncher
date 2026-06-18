@@ -70,10 +70,11 @@ pub async fn sync_now(app: &AppHandle) -> Result<SyncResult> {
 
     let changed = match result {
         Ok(crate::http::ManifestFetch::Modified { manifest, etag }) => {
-            // The server does not emit an ETag yet, so a conditional GET always
-            // returns a full 200. Decide "changed" by catalog CONTENT (the
-            // programs list) instead of assuming every body is new — otherwise
-            // the UI would flag an update on every sync tick. `generated_at` is
+            // The hub now emits a strong ETag and returns 304 on a matching
+            // If-None-Match, so this Modified branch is normally hit only on a
+            // genuine catalog change. We still decide "changed" by catalog
+            // CONTENT (the programs list) as a defensive fallback — correct even
+            // if a server returns a 200 without an ETag. `generated_at` is
             // deliberately excluded: it moves on each server-side rebuild even
             // when the catalog is identical.
             let content_changed = read_cached_manifest(&state)

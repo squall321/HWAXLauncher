@@ -39,10 +39,17 @@ pub fn spawn_loop(app: AppHandle) {
                 continue;
             };
 
+            let started = std::time::Instant::now();
             match connect_and_listen(&app, &url, &token).await {
-                Ok(()) => {
-                    attempt = 0; // clean close → reconnect promptly
+                Ok(()) if started.elapsed() >= Duration::from_secs(60) => {
+                    attempt = 0; // a real session held; reconnect promptly
                     tracing::debug!("agent WS closed; reconnecting");
+                }
+                Ok(()) => {
+                    // Upgraded then closed almost immediately — treat it like a
+                    // failure so the backoff grows instead of a 2s reconnect storm.
+                    attempt = attempt.saturating_add(1);
+                    tracing::debug!("agent WS closed immediately; backing off");
                 }
                 Err(e) => {
                     attempt = attempt.saturating_add(1);

@@ -33,6 +33,14 @@ fn route(server: &str, path: &str) -> String {
     format!("{}{}", server.trim_end_matches('/'), path)
 }
 
+/// Process-wide single-flight guard for `/refresh`. The agent has ONE credential
+/// pair, but several background loops (sync, heartbeat, audit-batch, WS) each go
+/// through `authed`; if two hit a 401 at the same expiry window and both call
+/// `/refresh`, the second replays the just-rotated refresh token and the hub
+/// flags it as reuse and revokes the WHOLE chain (forcing a manual re-pair). This
+/// lock serializes refresh so exactly one `/refresh` runs per expiry window.
+static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Attach the bearer token, run the request builder via `make`, and on a 401
 /// refresh the token once and retry. `make` is a closure so we can rebuild a
 /// fresh `RequestBuilder` (they are not `Clone` once a body is set).
@@ -49,8 +57,19 @@ where
     if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
         return Ok(resp);
     }
-    // 401 → refresh once, then retry with the new token.
-    let new_token = auth::refresh(http, server).await?;
+    // 401 → refresh, serialized so the refresh token is never replayed. Under the
+    // lock, re-read the stored token: if another task already rotated it while we
+    // waited, just use the new token and do NOT call /refresh again.
+    let new_token = {
+        let _guard = REFRESH_LOCK.lock().await;
+        let current = auth::access_token()?
+            .ok_or_else(|| anyhow!("not paired: no device_jwt in credential store"))?;
+        if current != token {
+            current
+        } else {
+            auth::refresh(http, server).await?
+        }
+    };
     let resp = make(http, &new_token)
         .send()
         .await
@@ -257,14 +276,8 @@ async fn post_json<T: Serialize>(
     })
     .await?;
     let status = resp.status();
-    if status == reqwest::StatusCode::NOT_IMPLEMENTED {
-        // installs/audit/heartbeat are Phase-2 server stubs (501) today. Treat a
-        // 501 as a soft no-op so the agent neither logs it as an error nor
-        // retry-storms — once the server implements these they return 2xx and
-        // this path is never taken (v2 §3 graceful degradation).
-        tracing::debug!(path, "endpoint not implemented on server yet (501); skipping");
-        return Ok(());
-    }
+    // installs/audit/heartbeat are fully implemented on the hub now (202/202/204),
+    // all of which satisfy is_success(); any non-2xx is a real error.
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
         bail!("POST {path} → {status}: {text}");
