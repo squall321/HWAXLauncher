@@ -80,6 +80,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .manage(commands::RunRegistry::new())
+        .manage(commands::InstallControl::new())
         .manage(telemetry::AuditQueue::new())
         .invoke_handler(tauri::generate_handler![
             // status / pairing

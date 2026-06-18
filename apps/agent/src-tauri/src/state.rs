@@ -98,6 +98,13 @@ impl AppState {
         self.error_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Reset the error counter (e.g. after a subsequent successful install) so a
+    /// single transient failure doesn't pin the tray dot Red for the whole
+    /// process lifetime.
+    pub fn clear_errors(&self) {
+        self.error_count.store(0, Ordering::Relaxed);
+    }
+
     pub fn error_count(&self) -> u64 {
         self.error_count.load(Ordering::Relaxed)
     }
